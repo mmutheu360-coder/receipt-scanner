@@ -13,6 +13,11 @@ function isValidDate(s: unknown): s is string {
   return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s
 }
 
+// Allowed rounding gap: 5 cents, or 0.2% of the amount, whichever is bigger
+function tolerance(amount: number) {
+  return Math.max(0.05, Math.abs(amount) * 0.002)
+}
+
 export function cleanAndValidate(raw: any) {
   const reasons: string[] = []
 
@@ -27,6 +32,8 @@ export function cleanAndValidate(raw: any) {
       : null
 
   const total = toNumber(raw?.total)
+  const subtotal = toNumber(raw?.subtotal)
+  const tax = toNumber(raw?.tax)
 
   let receipt_date: string | null = null
   if (isValidDate(raw?.receipt_date)) {
@@ -54,17 +61,44 @@ export function cleanAndValidate(raw: any) {
     reasons.push('Some item prices missing')
   }
 
+  const itemsSum =
+    items.length > 0 && items.every((i: any) => i.line_total !== null)
+      ? items.reduce((s: number, i: any) => s + i.line_total, 0)
+      : null
+
+  // What the items should add up to
+  let target: number | null = null
+  let targetLabel = ''
+  if (subtotal !== null) {
+    target = subtotal
+    targetLabel = 'subtotal'
+  } else if (total !== null && tax !== null) {
+    target = total - tax
+    targetLabel = 'total minus tax'
+  } else if (total !== null) {
+    target = total
+    targetLabel = 'total'
+  }
+
   if (
-    total !== null &&
-    items.length > 0 &&
-    items.every((i: any) => i.line_total !== null)
+    itemsSum !== null &&
+    target !== null &&
+    Math.abs(itemsSum - target) > tolerance(target)
   ) {
-    const sum = items.reduce((s: number, i: any) => s + i.line_total, 0)
-    if (Math.abs(sum - total) > 1) {
-      reasons.push(
-        `Items add up to ${sum.toFixed(2)} but total is ${total.toFixed(2)}`
-      )
-    }
+    reasons.push(
+      `Items add up to ${itemsSum.toFixed(2)} but ${targetLabel} is ${target.toFixed(2)}`
+    )
+  }
+
+  if (
+    subtotal !== null &&
+    tax !== null &&
+    total !== null &&
+    Math.abs(subtotal + tax - total) > tolerance(total)
+  ) {
+    reasons.push(
+      `Subtotal plus tax is ${(subtotal + tax).toFixed(2)} but total is ${total.toFixed(2)}`
+    )
   }
 
   if (receipt_date && new Date(receipt_date) > new Date()) {
@@ -75,9 +109,11 @@ export function cleanAndValidate(raw: any) {
     merchant,
     currency,
     total,
+    subtotal,
+    tax,
     receipt_date,
     items,
     needs_review: reasons.length > 0,
     review_reason: reasons.length > 0 ? reasons.join('; ') : null,
   }
-    }
+}
