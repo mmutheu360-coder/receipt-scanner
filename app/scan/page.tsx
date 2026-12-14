@@ -107,6 +107,8 @@ export default function ScanPage() {
           merchant: extracted.merchant,
           receipt_date: extracted.receipt_date,
           currency: extracted.currency,
+                    subtotal: extracted.subtotal,
+          tax: extracted.tax,
           total: extracted.total,
           needs_review: extracted.needs_review,
           review_reason: extracted.review_reason,
