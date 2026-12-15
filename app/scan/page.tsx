@@ -25,18 +25,6 @@ async function shrinkImage(file: File, maxSide = 2000, quality = 0.85): Promise<
   })
 }
 
-function blobToBase64(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => {
-      const result = reader.result as string
-      resolve(result.split(',')[1])
-    }
-    reader.onerror = reject
-    reader.readAsDataURL(blob)
-  })
-}
-
 export default function ScanPage() {
   const [file, setFile] = useState<File | null>(null)
   const [preview, setPreview] = useState('')
@@ -81,39 +69,11 @@ export default function ScanPage() {
         .from('receipt-photos')
         .getPublicUrl(fileName)
 
-      const imageUrl = urlData.publicUrl
-
-      setMessage('Reading receipt with AI...')
-      const base64 = await blobToBase64(small)
-
-      const res = await fetch('/api/extract-receipt', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ imageBase64: base64, mimeType: 'image/jpeg' }),
-      })
-
-      const extracted = await res.json()
-
-      if (!res.ok || extracted.error) {
-        throw new Error(extracted.error || 'Extraction failed')
-      }
-
       setMessage('Saving...')
 
       const { data: receipt, error: receiptError } = await supabase
         .from('receipts')
-        .insert({
-          image_url: imageUrl,
-          merchant: extracted.merchant,
-          receipt_date: extracted.receipt_date,
-          currency: extracted.currency,
-                    subtotal: extracted.subtotal,
-          tax: extracted.tax,
-          total: extracted.total,
-          needs_review: extracted.needs_review,
-          review_reason: extracted.review_reason,
-          ai_raw: extracted.ai_raw,
-        })
+        .insert({ image_url: urlData.publicUrl, read_status: 'unread' })
         .select()
         .single()
 
@@ -122,29 +82,8 @@ export default function ScanPage() {
         throw receiptError
       }
 
-      if (extracted.items.length > 0) {
-        const { error: itemsError } = await supabase
-          .from('receipt_items')
-          .insert(
-            extracted.items.map((it: any) => ({
-              receipt_id: receipt.id,
-              name: it.name,
-              quantity: it.quantity,
-              line_total: it.line_total,
-            }))
-          )
-
-        if (itemsError) {
-          console.error('ITEMS INSERT ERROR:', itemsError)
-          throw itemsError
-        }
-      }
-
-      setMessage('Saved!')
-
-      setTimeout(() => {
-        window.location.href = '/'
-      }, 600)
+      setMessage('Saved! Opening your receipt...')
+      window.location.href = `/receipt/${receipt.id}?read=1`
     } catch (err: any) {
       console.error('SCAN ERROR:', err)
       setMessage(`Error: ${err.name || 'Unknown'} - ${err.message || JSON.stringify(err)}`)
@@ -178,4 +117,4 @@ export default function ScanPage() {
       {message && <p className="text-sm mt-2">{message}</p>}
     </form>
   )
-}
+    }
