@@ -1,11 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { supabase } from '../../../lib/supabase'
 import { cleanAndValidate } from '../../../lib/validate'
 
 export const maxDuration = 60
 
-// 3 attempts x 18s + short pauses stays under the 60s limit
 const ATTEMPT_TIMEOUT_MS = 18000
-const RETRY_DELAYS_MS = [500, 1000]
+const RETRY_DELAYS_MS = [800]
 
 const PROMPT = `You are reading a photo of a shop receipt. Extract the data and respond ONLY with JSON in exactly this format, with no markdown:
 
@@ -80,23 +80,57 @@ async function callGemini(imageBase64: string, mimeType: string) {
   }
 }
 
+async function loadImage(url: string) {
+  const res = await fetch(url, { cache: 'no-store' })
+  if (!res.ok) {
+    throw new Error('Could not load the receipt photo')
+  }
+  const buffer = await res.arrayBuffer()
+  return {
+    base64: Buffer.from(buffer).toString('base64'),
+    mimeType: res.headers.get('content-type') || 'image/jpeg',
+  }
+}
+
 export async function POST(req: NextRequest) {
   try {
-    const { imageBase64, mimeType } = await req.json()
+    const { receiptId } = await req.json()
 
-    if (!imageBase64 || !mimeType) {
-      return NextResponse.json({ error: 'No image received' }, { status: 400 })
+    if (!receiptId) {
+      return NextResponse.json({ error: 'No receipt id' }, { status: 400 })
     }
 
+    const { data: receipt, error: loadError } = await supabase
+      .from('receipts')
+      .select('id, image_url, read_status')
+      .eq('id', receiptId)
+      .single()
+
+    if (loadError || !receipt) {
+      return NextResponse.json({ error: 'Receipt not found' }, { status: 404 })
+    }
+
+    if (receipt.read_status === 'read') {
+      return NextResponse.json({ ok: true })
+    }
+
+    if (!receipt.image_url) {
+      return NextResponse.json({ error: 'This receipt has no photo' }, { status: 400 })
+    }
+
+    const { base64, mimeType } = await loadImage(receipt.image_url)
+
+    let result: ReturnType<typeof cleanAndValidate> | null = null
+    let rawText = ''
     let lastError = 'Unknown error'
 
     for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
       try {
-        const text = await callGemini(imageBase64, mimeType)
+        const text = await callGemini(base64, mimeType)
         const cleaned = text.replace(/```json/g, '').replace(/```/g, '').trim()
-        const parsed = JSON.parse(cleaned)
-        const result = cleanAndValidate(parsed)
-        return NextResponse.json({ ...result, ai_raw: text })
+        result = cleanAndValidate(JSON.parse(cleaned))
+        rawText = text
+        break
       } catch (err: any) {
         lastError = err.message || 'Unknown error'
         if (attempt < RETRY_DELAYS_MS.length) {
@@ -105,12 +139,60 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    return NextResponse.json(
-      { error: `Could not read this receipt (${lastError}). Please try again.` },
-      { status: 503 }
-    )
+    if (!result) {
+      return NextResponse.json(
+        { error: `Could not read this receipt (${lastError}). Try again in a few minutes.` },
+        { status: 503 }
+      )
+    }
+
+    // Save the items first, but only if none exist yet (prevents duplicates on a retry)
+    const { count: existing } = await supabase
+      .from('receipt_items')
+      .select('id', { count: 'exact', head: true })
+      .eq('receipt_id', receiptId)
+
+    if (!existing && result.items.length > 0) {
+      const { error: itemsError } = await supabase.from('receipt_items').insert(
+        result.items.map((it: any) => ({
+          receipt_id: receiptId,
+          name: it.name,
+          quantity: it.quantity,
+          line_total: it.line_total,
+        }))
+      )
+
+      if (itemsError) {
+        console.error('ITEMS INSERT ERROR:', itemsError)
+        return NextResponse.json({ error: 'Could not save the items' }, { status: 500 })
+      }
+    }
+
+    // Mark the receipt as read last
+    const { error: updateError } = await supabase
+      .from('receipts')
+      .update({
+        merchant: result.merchant,
+        receipt_date: result.receipt_date,
+        currency: result.currency,
+        subtotal: result.subtotal,
+        tax: result.tax,
+        total: result.total,
+        needs_review: result.needs_review,
+        review_reason: result.review_reason,
+        ai_raw: rawText,
+        read_status: 'read',
+      })
+      .eq('id', receiptId)
+
+    if (updateError) {
+      console.error('RECEIPT UPDATE ERROR:', updateError)
+      return NextResponse.json({ error: 'Could not save the receipt' }, { status: 500 })
+    }
+
+    return NextResponse.json({ ok: true })
   } catch (err: any) {
     console.error('EXTRACT ROUTE ERROR:', err)
     return NextResponse.json({ error: err.message }, { status: 500 })
   }
-         }
+}
