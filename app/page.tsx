@@ -33,9 +33,15 @@ export default async function Home() {
         {receipts?.length === 0 && <p>No receipts yet.</p>}
 
         {receipts?.map((r) => (
-          <div key={r.id} className="border p-3 rounded">
+          <Link
+            key={r.id}
+            href={`/receipt/${r.id}`}
+            className="block border p-3 rounded hover:bg-gray-50"
+          >
             <div className="flex justify-between">
-              <h2 className="font-bold">{r.merchant || 'Unknown shop'}</h2>
+              <h2 className="font-bold">
+                {r.merchant || (r.read_status === 'read' ? 'Unknown shop' : 'Not read yet')}
+              </h2>
               <span>
                 {r.currency || ''} {r.total ?? '-'}
               </span>
@@ -43,12 +49,18 @@ export default async function Home() {
 
             <p className="text-sm text-gray-600">{r.receipt_date || 'No date'}</p>
 
+            {r.read_status !== 'read' && (
+              <p className="text-xs mt-1 bg-blue-100 text-blue-700 inline-block px-2 py-1 rounded">
+                Waiting to be read. Open it to try again.
+              </p>
+            )}
+
             {r.needs_review && (
               <p className="text-xs mt-1 bg-yellow-100 text-yellow-700 inline-block px-2 py-1 rounded">
                 Needs review: {r.review_reason}
               </p>
             )}
-          </div>
+          </Link>
         ))}
       </div>
     </div>
