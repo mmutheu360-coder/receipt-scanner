@@ -154,11 +154,12 @@ export async function POST(req: NextRequest) {
 
     if (!existing && result.items.length > 0) {
       const { error: itemsError } = await supabase.from('receipt_items').insert(
-        result.items.map((it: any) => ({
+                result.items.map((it: any, i: number) => ({
           receipt_id: receiptId,
           name: it.name,
           quantity: it.quantity,
           line_total: it.line_total,
+          position: i,
         }))
       )
 
