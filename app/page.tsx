@@ -22,11 +22,18 @@ export default async function Home() {
     <div className="p-6 max-w-2xl mx-auto">
       <h1 className="text-3xl font-bold mb-4">Receipt Scanner</h1>
 
-      <Link
+            <Link
         href="/scan"
         className="inline-block bg-blue-600 text-white px-4 py-2 rounded"
       >
         + Scan Receipt
+      </Link>
+
+      <Link
+        href="/totals"
+        className="inline-block ml-2 bg-gray-700 text-white px-4 py-2 rounded"
+      >
+        Totals
       </Link>
 
       <div className="mt-6 space-y-3">
