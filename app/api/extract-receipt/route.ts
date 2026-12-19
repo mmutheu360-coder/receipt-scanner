@@ -146,6 +146,20 @@ export async function POST(req: NextRequest) {
         { status: 503 }
       )
     }
+        // Flag possible duplicates (same shop, date and total as another receipt)
+    const dupes = await findDuplicates({
+      id: receiptId,
+      merchant: result.merchant,
+      receipt_date: result.receipt_date,
+      total: result.total,
+    })
+
+    if (dupes > 0) {
+      result.needs_review = true
+      result.review_reason = [result.review_reason, duplicateReason(dupes)]
+        .filter(Boolean)
+        .join('; ')
+    }
 
     // Save the items first, but only if none exist yet (prevents duplicates on a retry)
     const { count: existing } = await supabase
