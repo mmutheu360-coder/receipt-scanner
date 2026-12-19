@@ -118,6 +118,22 @@ export default function ReceiptEditor({
           line_total: r.line_total,
         })),
       })
+            // Keep the duplicate warning unless a person has already reviewed this receipt
+      if (!receipt.reviewed_at) {
+        const dupes = await findDuplicates({
+          id: receipt.id,
+          merchant: cleaned.merchant,
+          receipt_date: cleaned.receipt_date,
+          total: cleaned.total,
+        })
+
+        if (dupes > 0) {
+          cleaned.needs_review = true
+          cleaned.review_reason = [cleaned.review_reason, duplicateReason(dupes)]
+            .filter(Boolean)
+            .join('; ')
+        }
+      }
 
       const oldIds = items.map((it) => it.id)
 
