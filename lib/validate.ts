@@ -21,6 +21,10 @@ function tolerance(amount: number) {
 export function cleanAndValidate(raw: any) {
   const reasons: string[] = []
 
+  // Set when the numbers do not add up (a re-read might fix this)
+  let mathProblem = false
+  let mathGap = 0
+
   const merchant =
     typeof raw?.merchant === 'string' && raw.merchant.trim()
       ? raw.merchant.trim()
@@ -57,8 +61,11 @@ export function cleanAndValidate(raw: any) {
   if (!merchant) reasons.push('Shop name missing')
   if (total === null) reasons.push('Total missing')
   if (items.length === 0) reasons.push('No items found')
+
   if (items.some((i: any) => i.line_total === null)) {
     reasons.push('Some item prices missing')
+    mathProblem = true
+    mathGap = 1e9
   }
 
   const itemsSum =
@@ -88,6 +95,8 @@ export function cleanAndValidate(raw: any) {
     reasons.push(
       `Items add up to ${itemsSum.toFixed(2)} but ${targetLabel} is ${target.toFixed(2)}`
     )
+    mathProblem = true
+    mathGap = Math.max(mathGap, Math.abs(itemsSum - target))
   }
 
   if (
@@ -99,6 +108,8 @@ export function cleanAndValidate(raw: any) {
     reasons.push(
       `Subtotal plus tax is ${(subtotal + tax).toFixed(2)} but total is ${total.toFixed(2)}`
     )
+    mathProblem = true
+    mathGap = Math.max(mathGap, Math.abs(subtotal + tax - total))
   }
 
   if (receipt_date && new Date(receipt_date) > new Date()) {
@@ -115,5 +126,7 @@ export function cleanAndValidate(raw: any) {
     items,
     needs_review: reasons.length > 0,
     review_reason: reasons.length > 0 ? reasons.join('; ') : null,
+    math_problem: mathProblem,
+    math_gap: mathGap,
   }
 }
