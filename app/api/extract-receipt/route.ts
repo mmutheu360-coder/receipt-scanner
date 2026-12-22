@@ -5,8 +5,10 @@ import { findDuplicates, duplicateReason } from '../../../lib/duplicates'
 
 export const maxDuration = 60
 
-const ATTEMPT_TIMEOUT_MS = 18000
-const RETRY_DELAYS_MS = [800]
+const ATTEMPT_TIMEOUT_MS = 18000 // one AI call
+const RETRY_DELAYS_MS = [800] // quick retry if an AI call itself fails
+const MAX_REREADS = 2 // extra reads when the arithmetic does not add up
+const DEADLINE_MS = 50000 // never start a call that could run past this
 
 const PROMPT = `You are reading a photo of a shop receipt. Extract the data and respond ONLY with JSON in exactly this format, with no markdown:
 
@@ -93,7 +95,14 @@ async function loadImage(url: string) {
   }
 }
 
+type Reading = {
+  result: ReturnType<typeof cleanAndValidate>
+  raw: string
+}
+
 export async function POST(req: NextRequest) {
+  const startedAt = Date.now()
+
   try {
     const { receiptId } = await req.json()
 
@@ -121,32 +130,80 @@ export async function POST(req: NextRequest) {
 
     const { base64, mimeType } = await loadImage(receipt.image_url)
 
-    let result: ReturnType<typeof cleanAndValidate> | null = null
-    let rawText = ''
     let lastError = 'Unknown error'
 
-    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
-      try {
-        const text = await callGemini(base64, mimeType)
-        const cleaned = text.replace(/```json/g, '').replace(/```/g, '').trim()
-        result = cleanAndValidate(JSON.parse(cleaned))
-        rawText = text
-        break
-      } catch (err: any) {
-        lastError = err.message || 'Unknown error'
-        if (attempt < RETRY_DELAYS_MS.length) {
+    // Is there time for one more AI call before the 60 second limit?
+    const canAffordAnother = () =>
+      Date.now() - startedAt + ATTEMPT_TIMEOUT_MS < DEADLINE_MS
+
+    // One reading of the photo, with a quick retry if the AI call itself fails
+    const readOnce = async (): Promise<Reading | null> => {
+      for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
+        try {
+          const text = await callGemini(base64, mimeType)
+          const cleaned = text.replace(/```json/g, '').replace(/```/g, '').trim()
+          return { result: cleanAndValidate(JSON.parse(cleaned)), raw: text }
+        } catch (err: any) {
+          lastError = err.message || 'Unknown error'
+          const isLast = attempt === RETRY_DELAYS_MS.length
+          if (isLast || !canAffordAnother()) break
           await new Promise((r) => setTimeout(r, RETRY_DELAYS_MS[attempt]))
         }
       }
+      return null
     }
 
-    if (!result) {
+    let best = await readOnce()
+
+    if (!best) {
       return NextResponse.json(
         { error: `Could not read this receipt (${lastError}). Try again in a few minutes.` },
         { status: 503 }
       )
     }
-        // Flag possible duplicates (same shop, date and total as another receipt)
+
+    // If the numbers do not add up, read the photo again and keep the best reading
+    let reads = 1
+
+    while (
+      best.result.math_problem &&
+      reads <= MAX_REREADS &&
+      canAffordAnother()
+    ) {
+      const again = await readOnce()
+      reads += 1
+
+      if (!again) break
+
+      console.log(
+        `REREAD ${reads}: gap ${again.result.math_gap} (best so far ${best.result.math_gap})`
+      )
+
+      const better =
+        (!again.result.math_problem && best.result.math_problem) ||
+        (again.result.math_problem &&
+          best.result.math_problem &&
+          again.result.math_gap < best.result.math_gap)
+
+      if (better) best = again
+    }
+
+    const result = best.result
+    const rawText = best.raw
+
+    console.log(`READS: ${reads}, still a math problem: ${result.math_problem}`)
+
+    if (result.math_problem && reads > 1) {
+      result.needs_review = true
+      result.review_reason = [
+        result.review_reason,
+        `Read ${reads} times and none added up`,
+      ]
+        .filter(Boolean)
+        .join('; ')
+    }
+
+    // Flag possible duplicates (same shop, date and total as another receipt)
     const dupes = await findDuplicates({
       id: receiptId,
       merchant: result.merchant,
@@ -169,7 +226,7 @@ export async function POST(req: NextRequest) {
 
     if (!existing && result.items.length > 0) {
       const { error: itemsError } = await supabase.from('receipt_items').insert(
-                result.items.map((it: any, i: number) => ({
+        result.items.map((it: any, i: number) => ({
           receipt_id: receiptId,
           name: it.name,
           quantity: it.quantity,
