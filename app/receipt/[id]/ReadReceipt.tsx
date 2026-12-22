@@ -18,7 +18,7 @@ export default function ReadReceipt({
   const run = async () => {
     setBusy(true)
     setFailed(false)
-    setMessage('Reading receipt with AI... this can take up to 40 seconds.')
+    setMessage('Reading receipt with AI... this can take up to a minute.')
 
     try {
       const res = await fetch('/api/extract-receipt', {
