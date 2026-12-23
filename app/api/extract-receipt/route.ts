@@ -5,7 +5,14 @@ import { findDuplicates, duplicateReason } from '../../../lib/duplicates'
 
 export const maxDuration = 60
 
-const ATTEMPT_TIMEOUT_MS = 18000 // one AI call
+// Cheap, fast model for the first reading
+const FIRST_MODEL = 'gemini-flash-lite-latest'
+const FIRST_TIMEOUT_MS = 18000
+
+// Stronger model for re-reads, used only when the arithmetic fails
+const REREAD_MODEL = 'gemini-flash-latest'
+const REREAD_TIMEOUT_MS = 25000
+
 const RETRY_DELAYS_MS = [800] // quick retry if an AI call itself fails
 const MAX_REREADS = 2 // extra reads when the arithmetic does not add up
 const DEADLINE_MS = 50000 // never start a call that could run past this
@@ -33,14 +40,25 @@ Rules:
 - line_total is the total price printed for that line.
 - If the image is not a receipt, return null values and an empty items list.`
 
-async function callGemini(imageBase64: string, mimeType: string) {
+// Added on re-reads. It does not reveal any expected totals.
+const RETRY_NOTE = `
+
+Note: an earlier reading of this receipt did not add up. Read it again slowly and check every line. Pay special attention to repeated identical lines, voided or returned entries (these are negative amounts), and digits that look alike. Only report what is actually printed.`
+
+async function callGemini(
+  imageBase64: string,
+  mimeType: string,
+  model: string,
+  timeoutMs: number,
+  retryHint: boolean
+) {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), ATTEMPT_TIMEOUT_MS)
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
   const started = Date.now()
 
   try {
     const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent?key=${process.env.GEMINI_API_KEY}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${process.env.GEMINI_API_KEY}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -49,7 +67,7 @@ async function callGemini(imageBase64: string, mimeType: string) {
           contents: [
             {
               parts: [
-                { text: PROMPT },
+                { text: retryHint ? PROMPT + RETRY_NOTE : PROMPT },
                 { inline_data: { mime_type: mimeType, data: imageBase64 } },
               ],
             },
@@ -70,12 +88,15 @@ async function callGemini(imageBase64: string, mimeType: string) {
       throw new Error('Empty reply from the AI')
     }
 
-    console.log(`GEMINI OK in ${Date.now() - started}ms`)
+    console.log(`GEMINI OK (${model}) in ${Date.now() - started}ms`)
     return text as string
   } catch (err: any) {
-    console.error(`GEMINI FAILED after ${Date.now() - started}ms:`, err.message)
+    console.error(
+      `GEMINI FAILED (${model}) after ${Date.now() - started}ms:`,
+      err.message
+    )
     if (err.name === 'AbortError') {
-      throw new Error(`The AI did not answer within ${ATTEMPT_TIMEOUT_MS / 1000} seconds`)
+      throw new Error(`The AI did not answer within ${timeoutMs / 1000} seconds`)
     }
     throw err
   } finally {
@@ -133,27 +154,31 @@ export async function POST(req: NextRequest) {
     let lastError = 'Unknown error'
 
     // Is there time for one more AI call before the 60 second limit?
-    const canAffordAnother = () =>
-      Date.now() - startedAt + ATTEMPT_TIMEOUT_MS < DEADLINE_MS
+    const canAffordAnother = (timeoutMs: number) =>
+      Date.now() - startedAt + timeoutMs < DEADLINE_MS
 
     // One reading of the photo, with a quick retry if the AI call itself fails
-    const readOnce = async (): Promise<Reading | null> => {
+    const readOnce = async (
+      model: string,
+      timeoutMs: number,
+      retryHint: boolean
+    ): Promise<Reading | null> => {
       for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt++) {
         try {
-          const text = await callGemini(base64, mimeType)
+          const text = await callGemini(base64, mimeType, model, timeoutMs, retryHint)
           const cleaned = text.replace(/```json/g, '').replace(/```/g, '').trim()
           return { result: cleanAndValidate(JSON.parse(cleaned)), raw: text }
         } catch (err: any) {
           lastError = err.message || 'Unknown error'
           const isLast = attempt === RETRY_DELAYS_MS.length
-          if (isLast || !canAffordAnother()) break
+          if (isLast || !canAffordAnother(timeoutMs)) break
           await new Promise((r) => setTimeout(r, RETRY_DELAYS_MS[attempt]))
         }
       }
       return null
     }
 
-    let best = await readOnce()
+    let best = await readOnce(FIRST_MODEL, FIRST_TIMEOUT_MS, false)
 
     if (!best) {
       return NextResponse.json(
@@ -162,21 +187,22 @@ export async function POST(req: NextRequest) {
       )
     }
 
-    // If the numbers do not add up, read the photo again and keep the best reading
+    // If the numbers do not add up, re-read with the stronger model and keep the best reading
     let reads = 1
+    let bestFrom = 1
 
     while (
       best.result.math_problem &&
       reads <= MAX_REREADS &&
-      canAffordAnother()
+      canAffordAnother(REREAD_TIMEOUT_MS)
     ) {
-      const again = await readOnce()
+      const again = await readOnce(REREAD_MODEL, REREAD_TIMEOUT_MS, true)
       reads += 1
 
       if (!again) break
 
       console.log(
-        `REREAD ${reads}: gap ${again.result.math_gap} (best so far ${best.result.math_gap})`
+        `REREAD ${reads} with ${REREAD_MODEL}: gap ${again.result.math_gap} (best so far ${best.result.math_gap})`
       )
 
       const better =
@@ -185,13 +211,18 @@ export async function POST(req: NextRequest) {
           best.result.math_problem &&
           again.result.math_gap < best.result.math_gap)
 
-      if (better) best = again
+      if (better) {
+        best = again
+        bestFrom = reads
+      }
     }
 
     const result = best.result
     const rawText = best.raw
 
-    console.log(`READS: ${reads}, still a math problem: ${result.math_problem}`)
+    console.log(
+      `READS: ${reads}, used reading ${bestFrom}, still a math problem: ${result.math_problem}`
+    )
 
     if (result.math_problem && reads > 1) {
       result.needs_review = true
